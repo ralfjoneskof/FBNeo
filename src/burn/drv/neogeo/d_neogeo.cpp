@@ -1,6 +1,8 @@
 // FBNeo Neo Geo driver module
 
 #include "neogeo.h"
+#include "ymfm_opn.h"
+#include <vector>
 #include "bitswap.h"
 
 #if !defined ROM_VERIFY
@@ -26638,6 +26640,589 @@ struct BurnDriver BurnDrvKf2k2ps2re = {
 	BDF_GAME_WORKING | BDF_CLONE | BDF_HACK, 2, HARDWARE_PREFIX_CARTRIDGE | HARDWARE_SNK_NEOGEO, GBF_VSFIGHT, FBF_KOF,
 	NULL, kf2k2ps2reRomInfo, kf2k2ps2reRomName, NULL, NULL, NULL, NULL, neogeoInputInfo, neogeoDIPInfo,
 	kf2k2ps2reInit, NeoExit, NeoFrame, NeoRender, NeoScan, &NeoRecalcPalette,
+	0x1000,	304, 224, 4, 3
+};
+
+
+// The King of Fighters 2002 (PlayStation 2, Ver 1.0 2018-12-17, Hack)
+// Modified by EGCG / EGHT / GSC2007
+// Normal (non Plus) version. It uses a modified board ("music4" in the authors' MAME):
+// besides the normal sound system it has three more Z80 + YM2610 pairs, each one with the
+// sound program and samples of another game (KOF '98, KOF 2001 and SvC Chaos). The 68K sends
+// sound commands to them at 0xBE0000 (KOF '98), 0xBC0000 (KOF 2001) and 0xBA0000 (SvC);
+// the code in the extra P ROM (mapped at 0x900000) chooses the board for each sound.
+
+static struct BurnRomInfo kf2k2ps2RomDesc[] = {
+	{ "265ps2-p1.p1",		0x100000, 0x77a0044c, 1 | BRF_ESS | BRF_PRG },	//  0
+	{ "265ps2-p2.sp2",		0x500000, 0xf9e4456a, 1 | BRF_ESS | BRF_PRG },	//  1
+	{ "265ps2-p3.p3",		0x020000, 0x6e6beeba, 1 | BRF_ESS | BRF_PRG },	//  2
+
+	{ "265ps2-s1.s1",		0x020000, 0x714ade47, 2 | BRF_GRA },			//  3
+
+	KOF2002_DECRYPTED_SPR1													//  4,  5
+	KOF2002_DECRYPTED_SPR2													//  6,  7
+	KOF2002_DECRYPTED_SPR3													//  8,  9
+	{ "265ps2-c7.c7",		0x800000, 0xf0897b93, 3 | BRF_GRA },			// 10
+	{ "265ps2-c8.c8",		0x800000, 0x8d27a4a6, 3 | BRF_GRA },			// 11
+	{ "265ps2-c9.c9",		0x800000, 0x9939c08a, 3 | BRF_GRA },			// 12
+	{ "265ps2-c10.c10",		0x800000, 0xc724c069, 3 | BRF_GRA },			// 13
+
+	KOF2002_DECRYPTED_Z80													// 14
+
+	KOF2002_DECRYPTED_SND													// 15, 16
+
+	// extra sound board 0 (0xBE0000) - KOF '98
+	{ "214-m1.m1",			0x020000, 0xdabc427c, 0 | BRF_ESS | BRF_PRG },	// 17
+	{ "214-v1.v1",			0x400000, 0x63f7b045, 0 | BRF_SND },			// 18
+	{ "214-v2.v2",			0x400000, 0x25929059, 0 | BRF_SND },			// 19
+	{ "214-v3.v3",			0x200000, 0x92a2257d, 0 | BRF_SND },			// 20
+
+	// extra sound board 1 (0xBC0000) - KOF 2001
+	{ "262-m1d.m1",			0x040000, 0x4bcc537b, 0 | BRF_ESS | BRF_PRG },	// 21
+	{ "262-v1d.v1",			0x800000, 0xac2913bf, 0 | BRF_SND },			// 22
+	{ "262-v2d.v2",			0x800000, 0x15042f30, 0 | BRF_SND },			// 23
+
+	// extra sound board 2 (0xBA0000) - SvC Chaos
+	{ "269-m1d.m1",			0x080000, 0x7b7bf462, 0 | BRF_ESS | BRF_PRG },	// 24
+	{ "269-v1d.v1",			0x800000, 0xff64cd56, 0 | BRF_SND },			// 25
+	{ "269-v2d.v2",			0x800000, 0xa8dd6446, 0 | BRF_SND },			// 26
+};
+
+STDROMPICKEXT(kf2k2ps2, kf2k2ps2, neogeo)
+STD_ROM_FN(kf2k2ps2)
+
+#define PS2SND_NUM			3
+#define PS2SND_Z80_CLOCK	4000000
+#define PS2SND_BUFLEN		4096
+
+struct Ps2SndIntf : public ymfm::ymfm_interface
+{
+	UINT8 *rom;
+	UINT32 romlen;
+	INT32 timer[2];			// chip clocks left, -1 = stopped
+
+	Ps2SndIntf() : rom(NULL), romlen(0) { timer[0] = timer[1] = -1; }
+
+	virtual void ymfm_set_timer(uint32_t tnum, int32_t duration_in_clocks) { timer[tnum & 1] = duration_in_clocks; }
+	virtual void ymfm_update_irq(bool asserted) { ZetSetIRQLine(0, asserted ? CPU_IRQSTATUS_ACK : CPU_IRQSTATUS_NONE); }
+	virtual uint8_t ymfm_external_read(ymfm::access_class type, uint32_t address)
+	{
+		if (type == ymfm::ACCESS_ADPCM_A || type == ymfm::ACCESS_ADPCM_B) {
+			return (address < romlen) ? rom[address] : 0;
+		}
+		return 0;
+	}
+	void expire(INT32 tnum) { m_engine->engine_timer_expired(tnum); }
+};
+
+struct Ps2Snd
+{
+	UINT8 *z80rom;
+	UINT32 z80mask;
+	UINT8 *vrom;
+	UINT32 vlen;
+	UINT8 *ram;
+
+	Ps2SndIntf *intf;
+	ymfm::ym2610 *chip;
+
+	// state (saved)
+	UINT8 latch, reply, nmi_enable, nmi_pending;
+	INT32 bank[4];
+	INT64 zcyc;				// z80 cycles run since reset
+	INT64 ycyc;				// chip clocks elapsed since reset
+	INT64 samples;			// native samples generated since reset
+	INT64 frame_samples;	// value of samples at the start of this frame
+
+	INT32 buf[PS2SND_BUFLEN][2];
+};
+
+static Ps2Snd *ps2snd = NULL;
+static INT32 ps2snd_cur = 0;
+static INT64 ps2snd_frame_base = 0;	// z80 cycle (since reset) of the start of the frame
+static INT32 ps2snd_run_start = 0;	// ZetTotalCycles() when the current ZetRun started
+static INT32 ps2snd_in_run = 0;
+
+static INT32 Ps2SndFrameCycles()
+{
+	return (INT32)(((INT64)PS2SND_Z80_CLOCK * 100) / nBurnFPS);
+}
+
+static void Ps2SndSetBank(Ps2Snd &s, INT32 n, INT32 nBank)
+{
+	static const INT32 shift[4] = { 14, 13, 12, 11 };
+	static const INT32 start[4] = { 0x8000, 0xc000, 0xe000, 0xf000 };
+	static const INT32 size[4]  = { 0x4000, 0x2000, 0x1000, 0x0800 };
+
+	s.bank[n] = nBank & 0xff;
+	UINT8 *p = s.z80rom + (((UINT32)s.bank[n] << shift[n]) & s.z80mask);
+	ZetMapArea(start[n], start[n] + size[n] - 1, 0, p);
+	ZetMapArea(start[n], start[n] + size[n] - 1, 2, p);
+}
+
+static INT64 Ps2SndNow(Ps2Snd &s)
+{
+	if (ps2snd_in_run) return s.zcyc + (ZetTotalCycles() - ps2snd_run_start);
+	return s.zcyc;
+}
+
+static void Ps2SndRender(Ps2Snd &s, INT64 z80now)
+{
+	INT64 target = (z80now * 2) / 144;		// ym clock = 2 * z80 clock, native rate = clock / 144
+	ymfm::ym2610::output_data out;
+
+	while (s.samples < target) {
+		INT32 pos = (INT32)(s.samples - s.frame_samples);
+		s.chip->generate(&out, 1);
+		if (pos >= 0 && pos < PS2SND_BUFLEN) {
+			INT32 ssg = (INT32)(out.data[2] * 0.28);
+			s.buf[pos][0] = (INT32)(out.data[0] * 0.98) + ssg;
+			s.buf[pos][1] = (INT32)(out.data[1] * 0.98) + ssg;
+		}
+		s.samples++;
+	}
+}
+
+static UINT8 __fastcall Ps2SndZ80In(UINT16 nAddress)
+{
+	Ps2Snd &s = ps2snd[ps2snd_cur];
+
+	switch (nAddress & 0xff) {
+		case 0x00:
+			s.nmi_pending = 0;
+			return s.latch;
+
+		case 0x04:
+		case 0x05:
+		case 0x06:
+		case 0x07:
+			Ps2SndRender(s, Ps2SndNow(s));
+			return s.chip->read(nAddress & 3);
+
+		case 0x08: Ps2SndSetBank(s, 3, nAddress >> 8); break;
+		case 0x09: Ps2SndSetBank(s, 2, nAddress >> 8); break;
+		case 0x0a: Ps2SndSetBank(s, 1, nAddress >> 8); break;
+		case 0x0b: Ps2SndSetBank(s, 0, nAddress >> 8); break;
+	}
+
+	return 0;
+}
+
+static void __fastcall Ps2SndZ80Out(UINT16 nAddress, UINT8 nValue)
+{
+	Ps2Snd &s = ps2snd[ps2snd_cur];
+
+	switch (nAddress & 0xff) {
+		case 0x00:
+			s.latch = 0;
+			break;
+
+		case 0x04:
+		case 0x05:
+		case 0x06:
+		case 0x07:
+			Ps2SndRender(s, Ps2SndNow(s));
+			s.chip->write(nAddress & 3, nValue);
+			break;
+
+		case 0x08:
+			s.nmi_enable = 1;
+			if (s.nmi_pending) {
+				s.nmi_pending = 0;
+				ZetSetIRQLine(0x20, CPU_IRQSTATUS_ACK);
+				ZetSetIRQLine(0x20, CPU_IRQSTATUS_NONE);
+			}
+			break;
+
+		case 0x18:
+			s.nmi_enable = 0;
+			break;
+
+		case 0x0c:
+			s.reply = nValue;
+			break;
+	}
+}
+
+static UINT8 __fastcall Ps2SndZ80Read(UINT16)
+{
+	return 0xff;
+}
+
+static void __fastcall Ps2SndZ80Write(UINT16, UINT8)
+{
+}
+
+// run board i up to z80 cycle "target"
+static void Ps2SndRunTo(INT32 i, INT64 target)
+{
+	Ps2Snd &s = ps2snd[i];
+	if (s.zcyc >= target) return;
+
+	ZetCPUPush(1 + i);
+	ps2snd_cur = i;
+
+	while (s.zcyc < target) {
+		INT64 run = target - s.zcyc;
+		for (INT32 t = 0; t < 2; t++) {
+			if (s.intf->timer[t] >= 0) {
+				INT64 left = (s.intf->timer[t] + 1) / 2;
+				if (left < 1) left = 1;
+				if (left < run) run = left;
+			}
+		}
+		if (run > 0x4000) run = 0x4000;
+
+		ps2snd_run_start = ZetTotalCycles();
+		ps2snd_in_run = 1;
+		INT32 done = ZetRun((INT32)run);
+		ps2snd_in_run = 0;
+		if (done <= 0) done = (INT32)run;	// halted / idle
+
+		s.zcyc += done;
+		s.ycyc += done * 2;
+
+		for (INT32 t = 0; t < 2; t++) {
+			if (s.intf->timer[t] >= 0) {
+				s.intf->timer[t] -= done * 2;
+				if (s.intf->timer[t] <= 0) {
+					INT32 over = s.intf->timer[t];
+					s.intf->timer[t] = -1;
+					Ps2SndRender(s, s.zcyc);
+					s.intf->expire(t);
+					if (s.intf->timer[t] >= 0) s.intf->timer[t] += over;
+				}
+			}
+		}
+	}
+
+	ZetCPUPop();
+}
+
+static INT64 Ps2SndTargetNow()
+{
+	INT64 c = SekTotalCycles() / 3;
+	INT32 f = Ps2SndFrameCycles();
+	if (c < 0) c = 0;
+	if (c > f) c = f;
+	return ps2snd_frame_base + c;
+}
+
+static void Ps2SndCommand(INT32 i, UINT8 nCommand)
+{
+	Ps2Snd &s = ps2snd[i];
+
+	Ps2SndRunTo(i, Ps2SndTargetNow());
+
+	s.latch = nCommand;
+
+	ZetCPUPush(1 + i);
+	if (s.nmi_enable) {
+		ZetSetIRQLine(0x20, CPU_IRQSTATUS_ACK);
+		ZetSetIRQLine(0x20, CPU_IRQSTATUS_NONE);
+	} else {
+		s.nmi_pending = 1;
+	}
+	ZetCPUPop();
+}
+
+static UINT8 Ps2SndReply(INT32 i)
+{
+	Ps2SndRunTo(i, Ps2SndTargetNow());
+	return ps2snd[i].reply;
+}
+
+static INT32 Ps2SndBoard(UINT32 sekAddress)
+{
+	switch (sekAddress & 0xfe0000) {
+		case 0xbe0000: return 0;
+		case 0xbc0000: return 1;
+		case 0xba0000: return 2;
+	}
+	return -1;
+}
+
+static UINT8 __fastcall Ps2SndReadByte(UINT32 sekAddress)
+{
+	INT32 i = Ps2SndBoard(sekAddress);
+	if (i < 0) return 0xff;
+	if (sekAddress & 1) return 0;
+	return Ps2SndReply(i);
+}
+
+static UINT16 __fastcall Ps2SndReadWord(UINT32 sekAddress)
+{
+	INT32 i = Ps2SndBoard(sekAddress);
+	if (i < 0) return 0xffff;
+	return Ps2SndReply(i) << 8;
+}
+
+static void __fastcall Ps2SndWriteByte(UINT32 sekAddress, UINT8 byteValue)
+{
+	INT32 i = Ps2SndBoard(sekAddress);
+	if (i < 0 || (sekAddress & 1)) return;
+	Ps2SndCommand(i, byteValue);
+}
+
+static void __fastcall Ps2SndWriteWord(UINT32 sekAddress, UINT16 wordValue)
+{
+	INT32 i = Ps2SndBoard(sekAddress);
+	if (i < 0) return;
+	Ps2SndCommand(i, wordValue >> 8);
+}
+
+static void Ps2SndReset()
+{
+	if (ps2snd == NULL) return;
+
+	static const INT32 bank_init[4] = { 0x02, 0x06, 0x0e, 0x1e };
+
+	for (INT32 i = 0; i < PS2SND_NUM; i++) {
+		Ps2Snd &s = ps2snd[i];
+
+		ZetCPUPush(1 + i);
+		ps2snd_cur = i;
+		for (INT32 n = 0; n < 4; n++) Ps2SndSetBank(s, n, bank_init[n]);
+		ZetReset();
+		s.intf->timer[0] = s.intf->timer[1] = -1;
+		s.chip->reset();
+		ZetCPUPop();
+
+		s.latch = s.reply = 0;
+		s.nmi_enable = s.nmi_pending = 0;
+		s.zcyc = s.ycyc = 0;
+		s.samples = s.frame_samples = 0;
+		memset(s.ram, 0, 0x800);
+		memset(s.buf, 0, sizeof(s.buf));
+	}
+
+	ps2snd_frame_base = 0;
+}
+
+static INT32 Ps2SndScan(INT32 nAction, INT32 *)
+{
+	if (ps2snd == NULL) return 0;
+
+	if (nAction & ACB_MEMORY_RAM) {
+		struct BurnArea ba;
+		for (INT32 i = 0; i < PS2SND_NUM; i++) {
+			memset(&ba, 0, sizeof(ba));
+			ba.Data = ps2snd[i].ram;
+			ba.nLen = 0x800;
+			ba.szName = "Extra Z80 RAM";
+			BurnAcb(&ba);
+		}
+	}
+
+	if (nAction & ACB_DRIVER_DATA) {
+		for (INT32 i = 0; i < PS2SND_NUM; i++) {
+			Ps2Snd &s = ps2snd[i];
+
+			SCAN_VAR(s.latch);
+			SCAN_VAR(s.reply);
+			SCAN_VAR(s.nmi_enable);
+			SCAN_VAR(s.nmi_pending);
+			SCAN_VAR(s.bank);
+			SCAN_VAR(s.zcyc);
+			SCAN_VAR(s.ycyc);
+			SCAN_VAR(s.samples);
+			SCAN_VAR(s.frame_samples);
+			SCAN_VAR(s.intf->timer);
+
+			// ymfm chip state, through a fixed size buffer
+			std::vector<uint8_t> state;
+			UINT8 chipstate[0x1000];
+			UINT32 nLen = 0;
+			memset(chipstate, 0, sizeof(chipstate));
+			if (nAction & ACB_READ) {				// saving
+				ymfm::ymfm_saved_state saver(state, true);
+				s.chip->save_restore(saver);
+				nLen = state.size();
+				if (nLen > sizeof(chipstate)) nLen = sizeof(chipstate);
+				memcpy(chipstate, state.data(), nLen);
+			}
+			SCAN_VAR(nLen);
+			SCAN_VAR(chipstate);
+			if (nAction & ACB_WRITE) {				// loading
+				if (nLen > sizeof(chipstate)) nLen = sizeof(chipstate);
+				if (nLen) {
+					state.assign(chipstate, chipstate + nLen);
+					ymfm::ymfm_saved_state loader(state, false);
+					s.chip->save_restore(loader);
+					s.chip->invalidate_caches();
+				}
+
+				ZetCPUPush(1 + i);
+				for (INT32 n = 0; n < 4; n++) Ps2SndSetBank(s, n, s.bank[n]);
+				ZetCPUPop();
+			}
+		}
+		SCAN_VAR(ps2snd_frame_base);
+	}
+
+	return 0;
+}
+
+static INT32 Ps2SndInit()
+{
+	static const INT32 m1rom[PS2SND_NUM]  = { 17, 21, 24 };
+	static const INT32 m1len[PS2SND_NUM]  = { 0x20000, 0x40000, 0x80000 };
+	static const INT32 vfirst[PS2SND_NUM] = { 18, 22, 25 };
+	static const INT32 vnum[PS2SND_NUM]   = { 3, 2, 2 };
+
+	ps2snd = new Ps2Snd[PS2SND_NUM];
+	memset(ps2snd, 0, sizeof(Ps2Snd) * PS2SND_NUM);
+
+	for (INT32 i = 0; i < PS2SND_NUM; i++) {
+		Ps2Snd &s = ps2snd[i];
+		struct BurnRomInfo ri;
+
+		s.z80rom = (UINT8*)BurnMalloc(m1len[i]);
+		s.z80mask = m1len[i] - 1;
+		if (BurnLoadRom(s.z80rom, m1rom[i], 1)) return 1;
+
+		s.vlen = 0;
+		for (INT32 n = 0; n < vnum[i]; n++) {
+			BurnDrvGetRomInfo(&ri, vfirst[i] + n);
+			s.vlen += ri.nLen;
+		}
+		s.vrom = (UINT8*)BurnMalloc(s.vlen);
+		UINT32 offs = 0;
+		for (INT32 n = 0; n < vnum[i]; n++) {
+			BurnDrvGetRomInfo(&ri, vfirst[i] + n);
+			if (BurnLoadRom(s.vrom + offs, vfirst[i] + n, 1)) return 1;
+			offs += ri.nLen;
+		}
+
+		s.ram = (UINT8*)BurnMalloc(0x800);
+
+		s.intf = new Ps2SndIntf;
+		s.intf->rom = s.vrom;
+		s.intf->romlen = s.vlen;
+		s.chip = new ymfm::ym2610(*s.intf);
+		s.chip->set_fidelity(ymfm::OPN_FIDELITY_MED);
+
+		ZetInit(1 + i);
+		ZetOpen(1 + i);
+		ZetMapArea(0x0000, 0x7fff, 0, s.z80rom);
+		ZetMapArea(0x0000, 0x7fff, 2, s.z80rom);
+		ZetMapArea(0xf800, 0xffff, 0, s.ram);
+		ZetMapArea(0xf800, 0xffff, 1, s.ram);
+		ZetMapArea(0xf800, 0xffff, 2, s.ram);
+		ZetSetInHandler(Ps2SndZ80In);
+		ZetSetOutHandler(Ps2SndZ80Out);
+		ZetSetReadHandler(Ps2SndZ80Read);
+		ZetSetWriteHandler(Ps2SndZ80Write);
+		ZetClose();
+	}
+
+	// 68K side: the three extra sound ports (inside the memory card area)
+	SekOpen(0);
+	SekMapHandler(9, 0xba0000, 0xbfffff, MAP_READ | MAP_WRITE);
+	SekSetReadByteHandler(9, Ps2SndReadByte);
+	SekSetReadWordHandler(9, Ps2SndReadWord);
+	SekSetWriteByteHandler(9, Ps2SndWriteByte);
+	SekSetWriteWordHandler(9, Ps2SndWriteWord);
+	SekClose();
+
+	Ps2SndReset();
+
+	return 0;
+}
+
+static void Ps2SndExit()
+{
+	if (ps2snd == NULL) return;
+
+	for (INT32 i = 0; i < PS2SND_NUM; i++) {
+		Ps2Snd &s = ps2snd[i];
+		delete s.chip;
+		delete s.intf;
+		BurnFree(s.z80rom);
+		BurnFree(s.vrom);
+		BurnFree(s.ram);
+	}
+
+	delete [] ps2snd;
+	ps2snd = NULL;
+}
+
+// run the extra boards to the end of the frame and mix them into pBurnSoundOut
+static void Ps2SndEndFrame()
+{
+	INT32 f = Ps2SndFrameCycles();
+	INT64 end = ps2snd_frame_base + f;
+
+	for (INT32 i = 0; i < PS2SND_NUM; i++) {
+		Ps2Snd &s = ps2snd[i];
+
+		Ps2SndRunTo(i, end);
+		Ps2SndRender(s, end);
+
+		INT32 nIn = (INT32)(((end * 2) / 144) - s.frame_samples);
+		if (nIn > PS2SND_BUFLEN) nIn = PS2SND_BUFLEN;
+
+		if (pBurnSoundOut && nIn > 1) {
+			for (INT32 k = 0; k < nBurnSoundLen; k++) {
+				INT64 p = ((INT64)k * (nIn - 1) << 16) / ((nBurnSoundLen > 1) ? (nBurnSoundLen - 1) : 1);
+				INT32 a = (INT32)(p >> 16), fr = (INT32)(p & 0xffff);
+				INT32 b = (a + 1 < nIn) ? a + 1 : a;
+
+				for (INT32 c = 0; c < 2; c++) {
+					INT32 v = s.buf[a][c] + (INT32)(((INT64)(s.buf[b][c] - s.buf[a][c]) * fr) >> 16);
+					v += pBurnSoundOut[k * 2 + c];
+					pBurnSoundOut[k * 2 + c] = BURN_SND_CLIP(v);
+				}
+			}
+		}
+
+		// samples rendered past the end of the frame go to the start of the next one
+		INT32 extra = (INT32)(s.samples - s.frame_samples - nIn);
+		if (extra > 0 && nIn + extra <= PS2SND_BUFLEN) memmove(s.buf[0], s.buf[nIn], extra * sizeof(s.buf[0]));
+		s.frame_samples += nIn;
+	}
+
+	ps2snd_frame_base = end;
+}
+
+static INT32 kf2k2ps2Init()
+{
+	NeoCallbackActive->pResetCallback = Ps2SndReset;
+	NeoCallbackActive->pScan = Ps2SndScan;
+
+	INT32 nRet = NeoInit();
+
+	if (0 == nRet) {
+		NeoMapExtraRom(0x600000, 0x20000);
+		nRet = Ps2SndInit();
+	}
+
+	return nRet;
+}
+
+static INT32 kf2k2ps2Exit()
+{
+	Ps2SndExit();
+
+	return NeoExit();
+}
+
+static INT32 kf2k2ps2Frame()
+{
+	INT32 nRet = NeoFrame();
+
+	if (ps2snd) Ps2SndEndFrame();
+
+	return nRet;
+}
+
+struct BurnDriver BurnDrvKf2k2ps2 = {
+	"kf2k2ps2", "kof2002", "neogeo", NULL, "2018",
+	"The King of Fighters 2002 (PlayStation 2 ver 1.0, Hack)\0", NULL, "EGCG / EGHT / GSC2007", "Neo Geo MVS",
+	NULL, NULL, NULL, NULL,
+	BDF_GAME_WORKING | BDF_CLONE | BDF_HACK, 2, HARDWARE_PREFIX_CARTRIDGE | HARDWARE_SNK_NEOGEO, GBF_VSFIGHT, FBF_KOF,
+	NULL, kf2k2ps2RomInfo, kf2k2ps2RomName, NULL, NULL, NULL, NULL, neogeoInputInfo, neogeoDIPInfo,
+	kf2k2ps2Init, kf2k2ps2Exit, kf2k2ps2Frame, NeoRender, NeoScan, &NeoRecalcPalette,
 	0x1000,	304, 224, 4, 3
 };
 
